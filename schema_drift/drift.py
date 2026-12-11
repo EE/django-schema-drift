@@ -32,6 +32,7 @@ REFERENCE_SCHEMA = 'schema_drift_reference'
 # The snapshot locks every table it reads, and a foreign key to an unmanaged model locks its live table.
 # Waiting for a lock would queue the application's queries behind the check.
 LOCK_TIMEOUT = '2s'
+SIGNS = '"-" lines are only in the models, "+" lines only in the database.'
 
 
 def find_drift(apps: Apps = installed_apps) -> tuple[set[str], set[str]]:
@@ -67,19 +68,27 @@ def find_drift(apps: Apps = installed_apps) -> tuple[set[str], set[str]]:
     return reference - live - ignored, live - reference - ignored
 
 
+def signed(only_in_models: set[str], only_in_database: set[str]) -> list[str]:
+    """Prefix each line with its sign, as `SIGNS` explains.
+
+    Sorted by line, so both sides of a changed column or index sit next to each other.
+    """
+    lines = [(line, '-') for line in only_in_models] + [(line, '+') for line in only_in_database]
+    return [f'{sign} {line}' for line, sign in sorted(lines)]
+
+
 def find_migration_drift() -> Iterator[str]:
     """Apply every migration to an empty database, comparing it after each with the migration state.
 
-    Yields `<opener> -> <closer> <side> <line>`:
-    a database with `opener` applied and `closer` not differs from its migration state by that line,
-    `-` for a line only the state has, `+` for one only the database has.
+    Yields `<opener> -> <closer> <signed line>`:
+    a database with `opener` applied and `closer` not differs from its migration state by that line.
     `end` as the closer means no migration closes it.
     """
     executor = MigrationExecutor(connection)
     if connection.introspection.table_names():
         raise RuntimeError('find_migration_drift migrates the database, so it needs an empty one.')
     state = ProjectState(real_apps=executor.loader.unmigrated_apps)
-    opened: dict[tuple[str, str], str] = {}
+    opened: dict[str, str] = {}
     for migration, _ in executor.migration_plan(executor.loader.graph.leaf_nodes(), clean_start=True):
         # Data migrations print progress; stdout is for the drift.
         with contextlib.redirect_stdout(sys.stderr):
@@ -90,13 +99,13 @@ def find_migration_drift() -> Iterator[str]:
         except (FieldDoesNotExist, DatabaseError) as error:
             yield f'{name} cannot be built: {str(error).splitlines()[0]}'
             continue
-        drift = {('-', line) for line in only_in_state} | {('+', line) for line in only_in_database}
-        for side, line in sorted(opened.keys() - drift):
-            yield f'{opened.pop((side, line))} -> {name} {side} {line}'
-        for key in sorted(drift - opened.keys()):
-            opened[key] = name
-    for (side, line), opener in sorted(opened.items()):
-        yield f'{opener} -> end {side} {line}'
+        drift = signed(only_in_state, only_in_database)
+        for line in [line for line in opened if line not in drift]:
+            yield f'{opened.pop(line)} -> {name} {line}'
+        for line in drift:
+            opened.setdefault(line, name)
+    for line, opener in opened.items():
+        yield f'{opener} -> end {line}'
 
 
 def _snapshot(cursor: CursorWrapper, schema: str, names: list[str]) -> set[str]:

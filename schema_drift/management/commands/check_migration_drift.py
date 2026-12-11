@@ -7,14 +7,16 @@ from django.conf import settings
 from django.core.management.base import BaseCommand, CommandError, CommandParser
 from django.db import connection
 
-from schema_drift.drift import find_migration_drift
+from schema_drift.drift import SIGNS, find_migration_drift
+
+LEGEND = f'"A -> B" lines compare a database with A applied and B not with the models its migrations define. {SIGNS}'
 
 
 class Command(BaseCommand):
     help = (
         'Apply every migration to a scratch database and print the drift windows '
         'that SCHEMA_DRIFT_BASELINE does not list, in its format. '
-        'Migrations run for real, RunPython included.'
+        f'{LEGEND} Migrations run for real, RunPython included.'
     )
 
     def add_arguments(self, parser: CommandParser) -> None:
@@ -41,6 +43,8 @@ class Command(BaseCommand):
                     self.stdout.write(line)
         for line in sorted(stale):
             self.stderr.write(f'no longer observed: {line}')
+        if new or stale:
+            self.stderr.write(LEGEND)
 
         if update_baseline:
             path.write_text(''.join(f'{line}\n' for line in lines + new if line not in stale))
