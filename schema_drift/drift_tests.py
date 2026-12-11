@@ -50,6 +50,25 @@ def test_reports_a_duplicate_index():
 
 
 @pytest.mark.django_db
+@pytest.mark.parametrize('table', [
+    'CREATE TABLE {schema}.t (kind varchar(1) CHECK ({kind_in}))',
+    'CREATE TABLE {schema}.t (kind varchar(1)); CREATE INDEX ON {schema}.t (kind) WHERE {kind_in}',
+    'CREATE TABLE {schema}.t (kind varchar(1), valid boolean GENERATED ALWAYS AS ({kind_in}) STORED)',
+])
+def test_matches_an_upgraded_database_whose_expressions_postgres_respelled(table):
+    with connection.cursor() as cursor:
+        for schema, kind_in in [
+            ('migrated', "kind IN ('a', 'b')"),
+            # How Postgres prints the line above after a restore.
+            ('upgraded', "(kind)::text = ANY (ARRAY[('a'::character varying)::text, ('b'::character varying)::text])"),
+        ]:
+            cursor.execute(f'CREATE SCHEMA {schema}')
+            cursor.execute(table.format(schema=schema, kind_in=kind_in))
+
+        assert drift._snapshot(cursor, 'migrated', []) == drift._snapshot(cursor, 'upgraded', [])
+
+
+@pytest.mark.django_db
 def test_reports_drift_a_later_migration_hides(empty_schema):
     """The final schema is right, but a database stopped after 0002 or 0005 is not.
 

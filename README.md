@@ -27,6 +27,8 @@ though it needs the privilege to create a schema.
 It gives up after waiting 2 s for a lock, rather than hold up the queries queued behind it.
 Index and constraint names are compared only where `Meta` gives them, since migrations drop those by name;
 Django finds the rest by their columns, so their names drift harmlessly.
+After `pg_upgrade` or a restore, Postgres prints some expressions differently, `kind IN ('a', 'b')` among them,
+so both schemas are compared as a restore would print them.
 Collations, comments, triggers, functions and views are not compared.
 
 Accept a known difference by listing its line, without the sign, in `SCHEMA_DRIFT_IGNORE`:
