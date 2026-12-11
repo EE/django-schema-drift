@@ -4,15 +4,14 @@
 this proves the database does too,
 which a `SeparateDatabaseAndState` with mismatched halves, a stray `RunSQL` or a hand fix breaks.
 The schema editor builds every model in a scratch schema,
-both schemas are flattened into comparable lines,
-and the scratch schema is rolled back with the transaction.
+both schemas are flattened into comparable lines as a restore would print them,
+and the scratch schemas are rolled back with the transaction.
 
 Index and constraint names are compared only where `Meta` gives them, since migrations drop those by name;
 Django finds the rest by their columns, so their names drift harmlessly.
 Accepted differences go to `settings.SCHEMA_DRIFT_IGNORE`, spelled as `check_schema_drift` prints them.
 """
 import contextlib
-import re
 import sys
 from collections import Counter
 from collections.abc import Iterator
@@ -29,7 +28,8 @@ from django.db.migrations.state import ProjectState
 
 
 REFERENCE_SCHEMA = 'schema_drift_reference'
-# The snapshot locks every table it reads, and a foreign key to an unmanaged model locks its live table.
+RESTORED_SCHEMA = 'schema_drift_restored'
+# The snapshot locks every table it reads, and a foreign key to a table outside the schema being built locks it.
 # Waiting for a lock would queue the application's queries behind the check.
 LOCK_TIMEOUT = '2s'
 SIGNS = '"-" lines are only in the models, "+" lines only in the database.'
@@ -46,21 +46,17 @@ def find_drift(apps: Apps = installed_apps) -> tuple[set[str], set[str]]:
         live = _snapshot(cursor, live_schema, names)
 
         cursor.execute(f'CREATE SCHEMA {REFERENCE_SCHEMA}')
-        # Snapshots render a schema's own objects unqualified only while it leads the search path;
-        # the rest of the path stays for the extension types and operator classes it holds.
-        cursor.execute(
-            f"SELECT set_config('search_path', '{REFERENCE_SCHEMA}, ' || current_setting('search_path'), true)",
-        )
-        # Collected and run as one batch, which is faster than a round trip per statement.
-        with connection.schema_editor(collect_sql=True, atomic=False) as editor:
-            editor.create_model(MigrationRecorder.Migration)
-            for model in models:
-                editor.create_model(model)
-            # A foreign key needs the key it references, which can be a deferred `unique_together`
-            # of a model created after it.
-            editor.deferred_sql.sort(key=lambda sql: 'FOREIGN KEY' in str(sql))
-        cursor.execute('\n'.join(editor.collected_sql))
-        reference = _snapshot(cursor, REFERENCE_SCHEMA, names)
+        with _leading(cursor, REFERENCE_SCHEMA):
+            # Collected and run as one batch, which is faster than a round trip per statement.
+            with connection.schema_editor(collect_sql=True, atomic=False) as editor:
+                editor.create_model(MigrationRecorder.Migration)
+                for model in models:
+                    editor.create_model(model)
+                # A foreign key needs the key it references, which can be a deferred `unique_together`
+                # of a model created after it.
+                editor.deferred_sql.sort(key=lambda sql: 'FOREIGN KEY' in str(sql))
+            cursor.execute('\n'.join(editor.collected_sql))
+            reference = _snapshot(cursor, REFERENCE_SCHEMA, names)
 
         transaction.set_rollback(True)
 
@@ -111,60 +107,108 @@ def find_migration_drift() -> Iterator[str]:
 def _snapshot(cursor: CursorWrapper, schema: str, names: list[str]) -> set[str]:
     """Flatten a schema into one line per table, column, constraint and index, as Postgres renders them.
 
+    `pg_upgrade` and restores rebuild a schema from its printed definitions,
+    and Postgres prints some rebuilt expressions differently, `kind IN ('a', 'b')` among them.
+    A second rebuild prints them as the first did, so the lines come from a rebuilt copy.
     Only the index and constraint names in `names` are spelled out; a repeated line gets `(copy n)`.
+    """
+    with _leading(cursor, RESTORED_SCHEMA):
+        definitions = [definition for _, definition in _dump(cursor, schema, names) if definition]
+        # One batch, which is faster than a round trip per statement.
+        cursor.execute(';\n'.join([f'CREATE SCHEMA {RESTORED_SCHEMA}', *definitions]))
+        lines = Counter(line for line, _ in _dump(cursor, RESTORED_SCHEMA, names))
+        cursor.execute(f'DROP SCHEMA {RESTORED_SCHEMA} CASCADE')
+    return {f'{line} (copy {n})' if n > 1 else line for line, count in lines.items() for n in range(1, count + 1)}
+
+
+def _dump(cursor: CursorWrapper, schema: str, names: list[str]) -> list[tuple[str, str | None]]:
+    """Each table, column, constraint and index of `schema`, as a line and as the statement rebuilding it.
+
+    The statements rebuild it in `RESTORED_SCHEMA`, each after what it references; a column is part of its table's.
     """
     cursor.execute(
         """
-        SELECT 'table ' || c.relname
-        FROM pg_class c
-        WHERE c.relnamespace = %(schema)s::regnamespace AND c.relkind IN ('r', 'p')
+        WITH tables AS (
+            SELECT c.oid, c.relname, format('%%I.%%I', %(restored)s, c.relname) AS copy
+            FROM pg_class c
+            WHERE c.relnamespace = %(schema)s::regnamespace AND c.relkind IN ('r', 'p')
+        ), columns AS (
+            SELECT a.attrelid AS oid, a.attnum, a.attname, format_type(a.atttypid, a.atttypmod)
+                || CASE WHEN a.attnotnull THEN ' NOT NULL' ELSE '' END
+                || CASE a.attidentity WHEN 'a' THEN ' GENERATED ALWAYS AS IDENTITY'
+                                      WHEN 'd' THEN ' GENERATED BY DEFAULT AS IDENTITY' ELSE '' END
+                || CASE a.attgenerated
+                    WHEN '' THEN coalesce(' DEFAULT ' || pg_get_expr(d.adbin, d.adrelid), '')
+                    WHEN 's' THEN ' GENERATED ALWAYS AS (' || pg_get_expr(d.adbin, d.adrelid) || ') STORED'
+                    ELSE ' GENERATED ALWAYS AS (' || pg_get_expr(d.adbin, d.adrelid) || ') VIRTUAL' END
+                AS definition
+            FROM pg_attribute a
+            JOIN tables t ON t.oid = a.attrelid
+            LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
+            WHERE a.attnum > 0 AND NOT a.attisdropped
+        )
+        SELECT 'table ' || t.relname,
+            format('CREATE TABLE %%s (%%s)', t.copy, (
+                SELECT string_agg(quote_ident(attname) || ' ' || definition, ', ' ORDER BY attnum)
+                FROM columns WHERE columns.oid = t.oid
+            )),
+            0 AS step
+        FROM tables t
 
         UNION ALL
-        SELECT 'column ' || c.relname || '.' || a.attname || ' ' || format_type(a.atttypid, a.atttypmod)
-            || CASE WHEN a.attnotnull THEN ' NOT NULL' ELSE '' END
-            || CASE a.attidentity WHEN 'a' THEN ' GENERATED ALWAYS AS IDENTITY'
-                                  WHEN 'd' THEN ' GENERATED BY DEFAULT AS IDENTITY' ELSE '' END
-            || CASE WHEN a.attgenerated = 's' THEN ' GENERATED ALWAYS AS ' || pg_get_expr(d.adbin, d.adrelid)
-                    WHEN d.adbin IS NOT NULL THEN ' DEFAULT ' || pg_get_expr(d.adbin, d.adrelid) ELSE '' END
-        FROM pg_attribute a
-        JOIN pg_class c ON c.oid = a.attrelid
-        LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
-        WHERE c.relnamespace = %(schema)s::regnamespace AND c.relkind IN ('r', 'p')
-            AND a.attnum > 0 AND NOT a.attisdropped
+        SELECT 'column ' || t.relname || '.' || attname || ' ' || definition, NULL, 0
+        FROM columns JOIN tables t USING (oid)
 
         UNION ALL
-        SELECT 'constraint ' || c.relname
+        SELECT 'constraint ' || t.relname
             || CASE WHEN con.conname = ANY(%(names)s) THEN '.' || con.conname ELSE '' END
-            || ' ' || pg_get_constraintdef(con.oid)
+            || ' ' || pg_get_constraintdef(con.oid),
+            format('ALTER TABLE %%s ADD CONSTRAINT %%I %%s', t.copy, con.conname, pg_get_constraintdef(con.oid)),
+            CASE con.contype WHEN 'f' THEN 2 ELSE 1 END
         FROM pg_constraint con
-        JOIN pg_class c ON c.oid = con.conrelid
+        JOIN tables t ON t.oid = con.conrelid
         -- NOT NULL is a column property above; Postgres 18 also lists it as a constraint.
-        WHERE c.relnamespace = %(schema)s::regnamespace AND con.contype <> 'n'
+        WHERE con.contype <> 'n'
 
         UNION ALL
-        SELECT 'index ' || c.relname
+        SELECT 'index ' || t.relname
             || CASE WHEN ic.relname = ANY(%(names)s) THEN '.' || ic.relname ELSE '' END
-            || ' ' || pg_get_indexdef(i.indexrelid)
+            || ' ' || ix.uniq || ix.method,
+            format('CREATE %%sINDEX %%I ON %%s %%s', ix.uniq, ic.relname, t.copy, ix.method),
+            1
         FROM pg_index i
-        JOIN pg_class c ON c.oid = i.indrelid
+        JOIN tables t ON t.oid = i.indrelid
         JOIN pg_class ic ON ic.oid = i.indexrelid
-        WHERE c.relnamespace = %(schema)s::regnamespace
-            -- An index backing a primary key, unique or exclusion constraint is that constraint.
-            AND NOT EXISTS (
-                SELECT 1 FROM pg_constraint con
-                WHERE con.conindid = i.indexrelid AND con.conrelid = i.indrelid
-                    AND con.contype IN ('p', 'u', 'x')
-            )
+        -- Its name and table are on the line only as `names` asks, so it is printed from `USING` on.
+        CROSS JOIN LATERAL (
+            SELECT CASE WHEN i.indisunique THEN 'UNIQUE ' ELSE '' END AS uniq,
+                substring(pg_get_indexdef(i.indexrelid) FROM 'USING .*') AS method
+        ) ix
+        -- An index backing a primary key, unique or exclusion constraint is that constraint.
+        WHERE NOT EXISTS (
+            SELECT 1 FROM pg_constraint con
+            WHERE con.conindid = i.indexrelid AND con.conrelid = i.indrelid AND con.contype IN ('p', 'u', 'x')
+        )
+
+        ORDER BY step
         """,
-        {'schema': schema, 'names': names},
+        {'schema': schema, 'names': names, 'restored': RESTORED_SCHEMA},
     )
-    return {
-        f'{line} (copy {n})' if n > 1 else line
-        for line, count in Counter(_drop_index_name(line) for (line,) in cursor.fetchall()).items()
-        for n in range(1, count + 1)
-    }
+    return [(line, definition) for line, definition, _ in cursor.fetchall()]
 
 
-def _drop_index_name(line: str) -> str:
-    """`index t CREATE UNIQUE INDEX n ON s.t USING ...` -> `index t UNIQUE USING ...`."""
-    return re.sub(r'^(index \S+ )CREATE (UNIQUE )?INDEX \S+ ON (ONLY )?\S+ ', r'\1\2', line)
+@contextlib.contextmanager
+def _leading(cursor: CursorWrapper, schema: str) -> Iterator[None]:
+    """Put `schema` first on the search path while the block runs.
+
+    Postgres prints a schema's own objects unqualified only while it leads the search path,
+    and an unqualified name in a statement goes to the first schema that has it.
+    The rest of the path stays for the extension types and operator classes it holds.
+    """
+    cursor.execute("SELECT current_setting('search_path')")
+    [(path,)] = cursor.fetchall()
+    cursor.execute("SELECT set_config('search_path', %s, true)", [f'{schema}, {path}'])
+    yield
+    # Not in a `finally`: after an error the transaction takes no statements, and its rollback restores the path.
+    cursor.execute("SELECT set_config('search_path', %s, true)", [path])
+

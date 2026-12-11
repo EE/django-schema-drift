@@ -17,10 +17,6 @@ The live snapshot's share locks last until the rollback,
 so a `migrate` waiting on one holds up the queries queued behind it for the rest of the check.
 Taking the snapshot in a transaction of its own would release them first.
 
-## Indexes on materialized views
-
-The index query does not filter on `relkind`, so such an index prints as `+` without its table.
-
 ## `check_migration_drift` on long histories
 
 It compares the whole schema after every migration,
@@ -30,6 +26,8 @@ and building the reference schema each time takes most of it:
 Skipping migrations of built-in operations would miss drift such as testapp's 0005.
 Reusing the reference snapshot while the models' SQL is unchanged would skip the build
 only where a migration leaves the schema alone: 19 of those 122.
+Each snapshot also rebuilds its schema to print it as a restore would, about 2 ms a table,
+so 100 tables add some 0.4 s to every migration.
 
 ## Python 3.13
 
