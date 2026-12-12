@@ -1,4 +1,5 @@
 import pytest
+from django.core.management import call_command
 from django.db import OperationalError, connection, connections
 
 from schema_drift import drift
@@ -8,6 +9,14 @@ from schema_drift.drift import find_drift, find_migration_drift
 @pytest.mark.django_db
 def test_migrated_database_matches_its_migrations():
     """`contrib.auth`'s many-to-many tables have the id `migrate` gives them, not the one its models do."""
+    assert find_drift() == (set(), set())
+
+
+@pytest.mark.django_db
+def test_a_database_partway_matches_the_migrations_it_has_applied(empty_schema):
+    """It lacks the tables 0005 creates and what `SCHEMA_DRIFT_EXPECT` lists from 0007, as it should."""
+    call_command('migrate', 'testapp', '0004', verbosity=0)
+
     assert find_drift() == (set(), set())
 
 

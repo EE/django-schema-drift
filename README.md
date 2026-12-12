@@ -22,8 +22,10 @@ Add `'schema_drift'` to `INSTALLED_APPS`.
 
 prints one line per difference, `-` for what the database lacks and `+` for what only it has,
 and exits non-zero if there is any.
-It compares with what `migrate` builds from your migration files, so run it after `migrate`.
-That is what your models say, except where Django disagrees with itself:
+It compares with the schema built by the migrations the database has applied,
+so a database a deploy behind is not reported for what its pending migrations will do;
+`migrate --plan` lists those.
+Once all are applied, that is what your models say, except where Django disagrees with itself:
 with `BigAutoField`, the default since Django 6,
 `migrate` gives the many-to-many tables of `contrib.auth` a `bigint` id, and their models an `integer` one.
 It is safe on a production database: everything it creates is rolled back,
@@ -71,7 +73,7 @@ SCHEMA_DRIFT_EXPECT = {
 }
 ```
 
-The database must have these lines: a dropped policy or a changed function is a `-` line,
+A database with every migration applied must have these lines: a dropped policy or a changed function is a `-` line,
 which `SCHEMA_DRIFT_IGNORE` would hide.
 Major versions print some definitions differently, a view on one table among them,
 so run CI on production's major version, and update the expected lines after an upgrade.
