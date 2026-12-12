@@ -1,10 +1,12 @@
-"""Compare the database schema with the schema migrations create.
+"""Compare the database schema with the schema its migrations create.
 
 `makemigrations --check` proves the models agree with migration state;
 this proves the database does too,
 which a `SeparateDatabaseAndState` with mismatched halves, a stray `RunSQL` or a hand fix breaks.
-The reference is migration state, which `migrate` builds from, not the installed models:
-they differ where the autodetector does not look, `contrib.auth`'s many-to-many ids among them.
+The reference is the state of the migrations the database has applied, which `migrate` built it from,
+not the installed models:
+they differ where the autodetector does not look, `contrib.auth`'s many-to-many ids among them,
+and by what migrations not yet applied will do.
 The schema editor builds every model of that state in a scratch schema,
 both schemas are flattened into comparable lines as a restore would print them,
 and the scratch schemas are rolled back with the transaction.
@@ -41,10 +43,14 @@ SIGNS = '"-" lines are missing from the database, "+" lines are only in it.'
 
 def find_drift() -> tuple[set[str], set[str]]:
     """Return the lines the database lacks, and those only it has,
-    against the schema every migration on disk creates and `SCHEMA_DRIFT_EXPECT` adds to.
+    against the schema the migrations it has applied create.
+
+    This is the comparison `find_migration_drift` makes after every migration, made on the database at hand.
     """
-    models, database = _snapshots(MigrationLoader(connection).project_state().apps)
-    return _differences(models | _setting('SCHEMA_DRIFT_EXPECT'), database, _setting('SCHEMA_DRIFT_IGNORE'))
+    loader = MigrationLoader(connection)
+    # `django_migrations` also lists migrations since deleted or replaced by a squash, which the graph lacks.
+    applied = [key for key in loader.applied_migrations if key in loader.graph.nodes]
+    return _drift(loader.project_state(applied).apps, final=len(applied) == len(loader.graph.nodes))
 
 
 def signed(only_in_models: set[str], only_in_database: set[str]) -> list[str]:
@@ -62,25 +68,23 @@ def find_migration_drift() -> Iterator[str]:
     Yields `<opener> -> <closer> <signed line>`:
     a database with `opener` applied and `closer` not differs from its migration state by that line.
     `end` as the closer means no migration closes it.
-    `SCHEMA_DRIFT_EXPECT` describes the final database, so a database partway through may have its lines or not.
     """
     executor = MigrationExecutor(connection)
     if connection.introspection.table_names():
         raise RuntimeError('find_migration_drift migrates the database, so it needs an empty one.')
-    ignored = _setting('SCHEMA_DRIFT_IGNORE') | _setting('SCHEMA_DRIFT_EXPECT')
     state = ProjectState(real_apps=executor.loader.unmigrated_apps)
     opened: dict[str, str] = {}
-    for migration, _ in executor.migration_plan(executor.loader.graph.leaf_nodes(), clean_start=True):
+    plan = executor.migration_plan(executor.loader.graph.leaf_nodes(), clean_start=True)
+    for migration, _ in plan:
         # Data migrations print progress; stdout is for the drift.
         with contextlib.redirect_stdout(sys.stderr):
             state = executor.apply_migration(state, migration)
         name = f'{migration.app_label}.{migration.name}'
         try:
-            models, database = _snapshots(state.apps)
+            drift = signed(*_drift(state.apps, final=migration is plan[-1][0]))
         except (FieldDoesNotExist, DatabaseError) as error:
             yield f'{name} cannot be built: {str(error).splitlines()[0]}'
             continue
-        drift = signed(*_differences(models, database, ignored))
         for line in [line for line in opened if line not in drift]:
             yield f'{opened.pop(line)} -> {name} {line}'
         for line in drift:
@@ -93,8 +97,18 @@ def _setting(name: str) -> set[str]:
     return set(getattr(settings, name, ()))
 
 
-def _differences(models: set[str], database: set[str], ignored: set[str]) -> tuple[set[str], set[str]]:
-    """Return the lines only `models` have, and those only `database` has, less the `ignored` ones."""
+def _drift(apps: Apps, final: bool) -> tuple[set[str], set[str]]:
+    """Return the lines the database lacks, and those only it has, against the schema the models in `apps` create.
+
+    `SCHEMA_DRIFT_EXPECT` describes the database at the end of its history:
+    a `final` one must have its lines, one partway through may have them or not.
+    """
+    models, database = _snapshots(apps)
+    expected, ignored = _setting('SCHEMA_DRIFT_EXPECT'), _setting('SCHEMA_DRIFT_IGNORE')
+    if final:
+        models |= expected
+    else:
+        ignored |= expected
     return models - database - ignored, database - models - ignored
 
 
