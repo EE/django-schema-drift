@@ -1,15 +1,5 @@
 # TODO
 
-## `contrib.auth` with `BigAutoField`
-
-With `DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'`, which `startproject` writes,
-every project using `django.contrib.auth` reports `auth_group_permissions`, `auth_user_groups`
-and `auth_user_user_permissions` with an `integer` id in the models and `bigint` in the database.
-The installed models take `AuthConfig.default_auto_field`, `AutoField`,
-while migration state, which `migrate` builds from, takes the setting.
-Building the reference schema from migration state would match what `migrate` creates;
-`makemigrations --check` already proves the models agree with that state.
-
 ## A missing extension
 
 When the database lacks an extension the models need, `gin_trgm_ops` without `pg_trgm` among them,

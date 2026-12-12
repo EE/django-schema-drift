@@ -5,7 +5,7 @@ Nothing proves your database agrees with either:
 a `SeparateDatabaseAndState` whose halves disagree, a `RunSQL` that does something its state does not say,
 or a fix made by hand on a server all pass CI and surface later as a failing query.
 
-This app lets Django build the schema your models describe in a scratch schema,
+This app lets Django build the schema your migrations describe in a scratch schema,
 compares it with the real one table by table, column by column, constraint by constraint and index by index,
 and rolls the scratch schema back.
 PostgreSQL only.
@@ -14,7 +14,7 @@ PostgreSQL only.
 
 Add `'schema_drift'` to `INSTALLED_APPS`.
 
-## Check a database against the models
+## Check a database against the migrations
 
 ```bash
 ./manage.py check_schema_drift
@@ -22,6 +22,10 @@ Add `'schema_drift'` to `INSTALLED_APPS`.
 
 prints one line per difference, `-` for what the database lacks and `+` for what only it has,
 and exits non-zero if there is any.
+It compares with what `migrate` builds from your migration files, so run it after `migrate`.
+That is what your models say, except where Django disagrees with itself:
+with `BigAutoField`, the default since Django 6,
+`migrate` gives the many-to-many tables of `contrib.auth` a `bigint` id, and their models an `integer` one.
 It is safe on a production database: everything it creates is rolled back,
 though it needs the privilege to create a schema.
 It gives up after waiting 2 s for a lock, rather than hold up the queries queued behind it.
@@ -58,7 +62,7 @@ Other objects are only named, so they are reported when they appear or go, not w
 An extension's objects, PostGIS's `spatial_ref_sys` among them, belong to the extension,
 and a `serial` column's sequence to the column.
 
-List what your migrations create beyond the models in `SCHEMA_DRIFT_EXPECT`:
+List what your migrations create beyond their models in `SCHEMA_DRIFT_EXPECT`:
 
 ```python
 SCHEMA_DRIFT_EXPECT = {
@@ -160,7 +164,7 @@ It finds what CI cannot: a fix made by hand, an index nobody dropped,
 a foreign key a `RunSQL` re-added without `DEFERRABLE INITIALLY DEFERRED`,
 a policy a migration faked with `--fake` never created.
 Fix each with a migration or list it in `SCHEMA_DRIFT_IGNORE`.
-A squash builds what the models say,
+A squash builds what the migration state says,
 so a difference left in production stays one against every fresh database.
 
 Without access to the server, replay its history:

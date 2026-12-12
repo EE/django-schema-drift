@@ -1,9 +1,11 @@
-"""Compare the database schema with the schema the models would create.
+"""Compare the database schema with the schema migrations create.
 
 `makemigrations --check` proves the models agree with migration state;
 this proves the database does too,
 which a `SeparateDatabaseAndState` with mismatched halves, a stray `RunSQL` or a hand fix breaks.
-The schema editor builds every model in a scratch schema,
+The reference is migration state, which `migrate` builds from, not the installed models:
+they differ where the autodetector does not look, `contrib.auth`'s many-to-many ids among them.
+The schema editor builds every model of that state in a scratch schema,
 both schemas are flattened into comparable lines as a restore would print them,
 and the scratch schemas are rolled back with the transaction.
 
@@ -18,13 +20,13 @@ import sys
 from collections import Counter
 from collections.abc import Iterator
 
-from django.apps import apps as installed_apps
 from django.apps.registry import Apps
 from django.conf import settings
 from django.core.exceptions import FieldDoesNotExist
 from django.db import DatabaseError, connection, transaction
 from django.db.backends.utils import CursorWrapper
 from django.db.migrations.executor import MigrationExecutor
+from django.db.migrations.loader import MigrationLoader
 from django.db.migrations.recorder import MigrationRecorder
 from django.db.migrations.state import ProjectState
 
@@ -37,11 +39,11 @@ LOCK_TIMEOUT = '2s'
 SIGNS = '"-" lines are missing from the database, "+" lines are only in it.'
 
 
-def find_drift(apps: Apps = installed_apps) -> tuple[set[str], set[str]]:
+def find_drift() -> tuple[set[str], set[str]]:
     """Return the lines the database lacks, and those only it has,
-    against the schema the models in `apps` create and `SCHEMA_DRIFT_EXPECT` adds to.
+    against the schema every migration on disk creates and `SCHEMA_DRIFT_EXPECT` adds to.
     """
-    models, database = _snapshots(apps)
+    models, database = _snapshots(MigrationLoader(connection).project_state().apps)
     return _differences(models | _setting('SCHEMA_DRIFT_EXPECT'), database, _setting('SCHEMA_DRIFT_IGNORE'))
 
 
