@@ -6,7 +6,8 @@ from schema_drift.drift import find_drift, find_migration_drift
 
 
 @pytest.mark.django_db
-def test_migrated_database_matches_the_models():
+def test_migrated_database_matches_its_migrations():
+    """`contrib.auth`'s many-to-many tables have the id `migrate` gives them, not the one its models do."""
     assert find_drift() == (set(), set())
 
 

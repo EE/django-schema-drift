@@ -3,7 +3,8 @@ import os
 SECRET_KEY = 'test'
 USE_TZ = True
 DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'
-INSTALLED_APPS = ['schema_drift', 'testproject.testapp']
+# `contrib.auth` sets `AutoField`, which `migrate` ignores for its many-to-many tables.
+INSTALLED_APPS = ['django.contrib.contenttypes', 'django.contrib.auth', 'schema_drift', 'testproject.testapp']
 DATABASES = {
     'default': {
         'ENGINE': 'django.db.backends.postgresql',
