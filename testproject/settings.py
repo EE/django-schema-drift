@@ -13,3 +13,12 @@ DATABASES = {
         'HOST': os.environ.get('POSTGRES_HOST', 'localhost'),
     },
 }
+# What testapp's 0007 creates beyond the models.
+SCHEMA_DRIFT_EXPECT = {
+    'function book_touch() md5 bdd55ed444d0bec450ffb793379d6858',
+    "policy testapp_book.book_tenant PERMISSIVE FOR ALL TO public "
+    "USING ((author_id = (current_setting('app.author'::text))::bigint))",
+    'table testapp_book ENABLE ROW LEVEL SECURITY',
+    'trigger book_touch BEFORE INSERT OR UPDATE ON testapp_book FOR EACH ROW EXECUTE FUNCTION book_touch()',
+    'view testapp_author_books SELECT author_id, count(*) AS books FROM testapp_book GROUP BY author_id',
+}

@@ -29,7 +29,7 @@ Index and constraint names are compared only where `Meta` gives them, since migr
 Django finds the rest by their columns, so their names drift harmlessly.
 After `pg_upgrade` or a restore, Postgres prints some expressions differently, `kind IN ('a', 'b')` among them,
 so both schemas are compared as a restore would print them.
-Collations, comments, triggers, functions and views are not compared.
+Collations, comments and privileges are not compared, nor anything outside the current schema.
 
 Accept a known difference by listing its line, without the sign, in `SCHEMA_DRIFT_IGNORE`:
 
@@ -38,6 +38,42 @@ SCHEMA_DRIFT_IGNORE = {
     'index myapp_article USING btree (slug varchar_pattern_ops)',
 }
 ```
+
+### What Django does not create
+
+Triggers, functions, views and row level security come from `RunSQL` or a hand fix,
+so models cannot say what the database should have.
+They still get a line each, and so does every other object in the schema,
+so nothing there goes unseen:
+
+```
++ extension pg_trgm (definition not compared)
++ function article_touch() md5 bdd55ed444d0bec450ffb793379d6858
++ policy myapp_article.tenant PERMISSIVE FOR ALL TO public USING ((tenant_id = (current_setting('app.tenant'::text))::bigint))
++ table myapp_article ENABLE ROW LEVEL SECURITY
++ trigger article_touch BEFORE UPDATE ON myapp_article FOR EACH ROW EXECUTE FUNCTION article_touch()
++ type mood (definition not compared)
++ view myapp_author_stats SELECT author_id, count(*) AS articles FROM myapp_article GROUP BY author_id
+```
+
+Triggers, policies and views are printed in full; a function as the md5 of its definition, as its body is code.
+Any other kind of object is named with `(definition not compared)`:
+it is reported when it appears or goes, not when it changes.
+An extension's own functions and types are part of the extension, and a `serial` column's sequence part of the column.
+
+List the lines your migrations create in `SCHEMA_DRIFT_EXPECT`:
+
+```python
+SCHEMA_DRIFT_EXPECT = {
+    'table myapp_article ENABLE ROW LEVEL SECURITY',
+    "policy myapp_article.tenant PERMISSIVE FOR ALL TO public USING ((tenant_id = (current_setting('app.tenant'::text))::bigint))",
+}
+```
+
+The database must then have them: a dropped policy or a changed function is a `-` line,
+where `SCHEMA_DRIFT_IGNORE` would hide it either way.
+These lines are read as Postgres prints them, without the rebuild that tables get,
+so after `pg_upgrade` an expression in a view, policy or trigger may need its new spelling.
 
 A test that runs `schema_drift.drift.find_drift()` on your test database,
 which is built by migrations, fails CI when migrations leave the final schema wrong.
@@ -64,6 +100,9 @@ myapp.0002_add_isbn -> myapp.0003_fix_isbn - column myapp_book.isbn character va
 
 means a database with `0002` applied and `0003` not differs from its migration state by that line.
 `end` as the closer means no migration closes the window.
+
+Migration state describes only what Django creates,
+so only tables, columns, constraints and indexes are compared here, not what `SCHEMA_DRIFT_EXPECT` lists.
 
 Built-in operations drift too, so every migration is compared:
 a migration that creates a foreign key and makes it one-to-one, as a squash can,
@@ -121,7 +160,8 @@ Check both histories:
 
 Run `check_schema_drift` on production and staging, and again before a squash.
 It finds what CI cannot: a fix made by hand, an index nobody dropped,
-a foreign key a `RunSQL` re-added without `DEFERRABLE INITIALLY DEFERRED`.
+a foreign key a `RunSQL` re-added without `DEFERRABLE INITIALLY DEFERRED`,
+a policy a migration faked with `--fake` never created.
 Fix each with a migration or list it in `SCHEMA_DRIFT_IGNORE`.
 A squash builds what the models say,
 so a difference left in production stays one against every fresh database.

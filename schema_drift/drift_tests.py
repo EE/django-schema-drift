@@ -50,6 +50,55 @@ def test_reports_a_duplicate_index():
 
 
 @pytest.mark.django_db
+def test_reports_an_expected_object_gone_or_changed():
+    """`SCHEMA_DRIFT_EXPECT` lists what testapp's 0007 creates beyond the models."""
+    with connection.cursor() as cursor:
+        cursor.execute('DROP POLICY book_tenant ON testapp_book')
+        cursor.execute(
+            'CREATE OR REPLACE FUNCTION book_touch() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN RETURN NEW; END$$'
+        )
+
+    assert find_drift() == (
+        {
+            'function book_touch() md5 bdd55ed444d0bec450ffb793379d6858',
+            "policy testapp_book.book_tenant PERMISSIVE FOR ALL TO public "
+            "USING ((author_id = (current_setting('app.author'::text))::bigint))",
+        },
+        {'function book_touch() md5 9ffec8b27753b54f0b5ef46c055ebddc'},
+    )
+
+
+@pytest.mark.django_db
+def test_names_every_object_it_cannot_print_but_not_their_parts():
+    """An extension's objects are the extension's, and a column's sequence is printed in its default."""
+    with connection.cursor() as cursor:
+        cursor.execute("""
+            CREATE EXTENSION pg_trgm;
+            CREATE TYPE mood AS ENUM ('happy');
+            CREATE TABLE counter (id serial);
+            CREATE RULE book_keep AS ON DELETE TO testapp_book DO INSTEAD NOTHING;
+            CREATE MATERIALIZED VIEW author_names AS SELECT name FROM testapp_author;
+            CREATE INDEX ON author_names (name);
+            CREATE CONSTRAINT TRIGGER book_check AFTER INSERT ON testapp_book
+                FOR EACH ROW EXECUTE FUNCTION book_touch();
+            ALTER TABLE testapp_author FORCE ROW LEVEL SECURITY;
+        """)
+
+    assert find_drift() == (set(), {
+        'extension pg_trgm (definition not compared)',
+        'type mood (definition not compared)',
+        'table counter',
+        "column counter.id integer NOT NULL DEFAULT nextval('counter_id_seq'::regclass)",
+        'rule book_keep on table testapp_book (definition not compared)',
+        'materialized view author_names SELECT name FROM testapp_author',
+        'index author_names_name_idx (definition not compared)',
+        'trigger book_check AFTER INSERT ON testapp_book NOT DEFERRABLE INITIALLY IMMEDIATE '
+        'FOR EACH ROW EXECUTE FUNCTION book_touch()',
+        'table testapp_author FORCE ROW LEVEL SECURITY',
+    })
+
+
+@pytest.mark.django_db
 @pytest.mark.parametrize('table', [
     'CREATE TABLE {schema}.t (kind varchar(1) CHECK ({kind_in}))',
     'CREATE TABLE {schema}.t (kind varchar(1)); CREATE INDEX ON {schema}.t (kind) WHERE {kind_in}',
@@ -65,7 +114,10 @@ def test_matches_an_upgraded_database_whose_expressions_postgres_respelled(table
             cursor.execute(f'CREATE SCHEMA {schema}')
             cursor.execute(table.format(schema=schema, kind_in=kind_in))
 
-        assert drift._snapshot(cursor, 'migrated', []) == drift._snapshot(cursor, 'upgraded', [])
+        assert (
+            drift._snapshot(cursor, 'migrated', [], beyond_django=True)
+            == drift._snapshot(cursor, 'upgraded', [], beyond_django=True)
+        )
 
 
 @pytest.mark.django_db
@@ -73,6 +125,7 @@ def test_reports_drift_a_later_migration_hides(empty_schema):
     """The final schema is right, but a database stopped after 0002 or 0005 is not.
 
     0005 has only built-in operations.
+    What 0007 creates beyond the models is not reported: migration state describes only what Django creates.
     """
     assert list(find_migration_drift()) == [
         'testapp.0002_book_isbn_too_short -> testapp.0003_book_isbn_repair '

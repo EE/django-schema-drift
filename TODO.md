@@ -41,6 +41,24 @@ There is no `--database`, and only the current schema is compared.
 
 `db_collation` is a field option; `pg_attribute.attcollation` would add it to the column line.
 
+## Properties nobody prints
+
+Every object in the schema gets a line, but only the properties someone wrote a printer for are on it:
+collations, comments, privileges, `reloptions` and storage parameters are not.
+Privileges matter most, since row level security without them is half the picture;
+`relacl` would add them to the table line, once role names that differ between servers have a story.
+
+## Restoring what Django does not create
+
+Triggers, policies and views are read as found, not rebuilt as tables are,
+so after `pg_upgrade` their expressions can come back spelled differently.
+Rebuilding them needs the functions and views they reference rebuilt first, in dependency order.
+
+## Definitions of other objects
+
+Enum labels, domain checks, rules and sequences are named but their definitions not compared.
+Each has a printer to write: `pg_enum`, `pg_get_constraintdef`, `pg_get_ruledef`, `pg_sequences`.
+
 ## CI
 
 No matrix of Django 4.2 to 6 and PostgreSQL 13 to 18 runs the tests.
