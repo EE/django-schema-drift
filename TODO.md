@@ -1,5 +1,20 @@
 # TODO
 
+## `contrib.auth` with `BigAutoField`
+
+With `DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'`, which `startproject` writes,
+every project using `django.contrib.auth` reports `auth_group_permissions`, `auth_user_groups`
+and `auth_user_user_permissions` with an `integer` id in the models and `bigint` in the database.
+The installed models take `AuthConfig.default_auto_field`, `AutoField`,
+while migration state, which `migrate` builds from, takes the setting.
+Building the reference schema from migration state would match what `migrate` creates;
+`makemigrations --check` already proves the models agree with that state.
+
+## A missing extension
+
+When the database lacks an extension the models need, `gin_trgm_ops` without `pg_trgm` among them,
+building the reference schema fails with a traceback instead of a line saying so.
+
 ## Serial primary keys
 
 A database created before Django 4.1 keeps `serial` columns, which print as
@@ -9,7 +24,7 @@ The report is true and the fix belongs to the database; a README note with the c
 ## Whole-table ignores
 
 `SCHEMA_DRIFT_IGNORE` matches single lines,
-so a table outside Django (`createcachetable`, PostGIS `spatial_ref_sys`) takes an entry per column and index.
+so a table outside Django (`createcachetable`) takes an entry per column and index.
 
 ## Locks held while the reference schema is built
 
@@ -37,10 +52,24 @@ so 100 tables add some 0.4 s to every migration.
 
 There is no `--database`, and only the current schema is compared.
 
-## Collations
+## Properties nobody prints
 
+Collations, comments, privileges, `reloptions` and storage parameters are on no line.
+Privileges matter most, since row level security without them is half the picture;
+`relacl` could go on the table line, once role names that differ between servers have a story.
 `db_collation` is a field option; `pg_attribute.attcollation` would add it to the column line.
+
+## Views rebuilt in creation order
+
+A view that `CREATE OR REPLACE VIEW` pointed at a newer view is rebuilt before it,
+so its line names the newer one with its schema. Ordering by `pg_depend` would fix it.
+
+## Definitions of other objects
+
+Enum labels, domain checks, rules and sequences are named but their definitions not compared.
+Each has a printer to write: `pg_enum`, `pg_get_constraintdef`, `pg_get_ruledef`, `pg_sequences`.
 
 ## CI
 
 No matrix of Django 4.2 to 6 and PostgreSQL 13 to 18 runs the tests.
+Run by hand with `docker run postgres:N` and `PGPORT`, it found views printed differently before 16.

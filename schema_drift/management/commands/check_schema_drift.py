@@ -6,7 +6,10 @@ from schema_drift.drift import SIGNS, find_drift, signed
 
 
 class Command(BaseCommand):
-    help = f'Compare the database schema with the one the models would create. {SIGNS}'
+    help = (
+        'Compare the database schema with the one the models would create, '
+        f'and the rest of it with SCHEMA_DRIFT_EXPECT. {SIGNS}'
+    )
 
     def handle(self, *args: Any, **options: Any) -> None:
         lines = signed(*find_drift())

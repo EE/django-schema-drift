@@ -50,12 +50,61 @@ def test_reports_a_duplicate_index():
 
 
 @pytest.mark.django_db
-@pytest.mark.parametrize('table', [
-    'CREATE TABLE {schema}.t (kind varchar(1) CHECK ({kind_in}))',
-    'CREATE TABLE {schema}.t (kind varchar(1)); CREATE INDEX ON {schema}.t (kind) WHERE {kind_in}',
-    'CREATE TABLE {schema}.t (kind varchar(1), valid boolean GENERATED ALWAYS AS ({kind_in}) STORED)',
+def test_reports_an_expected_object_gone_or_changed():
+    """`SCHEMA_DRIFT_EXPECT` lists what testapp's 0007 creates beyond the models."""
+    with connection.cursor() as cursor:
+        cursor.execute('DROP POLICY book_tenant ON testapp_book')
+        cursor.execute(
+            'CREATE OR REPLACE FUNCTION book_touch() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN RETURN NEW; END$$'
+        )
+
+    assert find_drift() == (
+        {
+            'function book_touch() md5 bdd55ed444d0bec450ffb793379d6858',
+            "policy testapp_book.book_tenant AS PERMISSIVE FOR ALL TO public "
+            "USING ((author_id = (current_setting('app.author'::text))::bigint))",
+        },
+        {'function book_touch() md5 9ffec8b27753b54f0b5ef46c055ebddc'},
+    )
+
+
+@pytest.mark.django_db
+def test_gives_every_object_one_line():
+    """Objects without a printer are named; an extension's objects and a column's sequence are not their own."""
+    with connection.cursor() as cursor:
+        cursor.execute("""
+            CREATE EXTENSION pg_trgm;
+            CREATE TYPE mood AS ENUM ('happy');
+            CREATE TABLE counter (id serial);
+            CREATE RULE book_keep AS ON DELETE TO testapp_book DO INSTEAD NOTHING;
+            CREATE MATERIALIZED VIEW author_count AS SELECT count(*) AS authors FROM testapp_author;
+            CREATE INDEX ON author_count (authors);
+            CREATE CONSTRAINT TRIGGER book_check AFTER INSERT ON testapp_book
+                FOR EACH ROW EXECUTE FUNCTION book_touch();
+        """)
+
+    assert find_drift() == (set(), {
+        'extension pg_trgm (definition not compared)',
+        'type mood (definition not compared)',
+        'table counter',
+        "column counter.id integer NOT NULL DEFAULT nextval('counter_id_seq'::regclass)",
+        'rule book_keep on table testapp_book (definition not compared)',
+        'materialized view author_count SELECT count(*) AS authors FROM testapp_author',
+        'index author_count USING btree (authors)',
+        'trigger book_check AFTER INSERT ON testapp_book NOT DEFERRABLE INITIALLY IMMEDIATE '
+        'FOR EACH ROW EXECUTE FUNCTION book_touch()',
+    })
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize('objects', [
+    'CREATE TABLE t (kind varchar(1) CHECK ({kind_in}))',
+    'CREATE TABLE t (kind varchar(1)); CREATE INDEX ON t (kind) WHERE {kind_in}',
+    'CREATE TABLE t (kind varchar(1), valid boolean GENERATED ALWAYS AS ({kind_in}) STORED)',
+    'CREATE TABLE t (kind varchar(1)); CREATE VIEW v AS SELECT * FROM t WHERE {kind_in}',
+    'CREATE TABLE t (kind varchar(1)); CREATE POLICY p ON t USING ({kind_in})',
 ])
-def test_matches_an_upgraded_database_whose_expressions_postgres_respelled(table):
+def test_matches_an_upgraded_database_whose_expressions_postgres_respelled(objects):
     with connection.cursor() as cursor:
         for schema, kind_in in [
             ('migrated', "kind IN ('a', 'b')"),
@@ -63,7 +112,8 @@ def test_matches_an_upgraded_database_whose_expressions_postgres_respelled(table
             ('upgraded', "(kind)::text = ANY (ARRAY[('a'::character varying)::text, ('b'::character varying)::text])"),
         ]:
             cursor.execute(f'CREATE SCHEMA {schema}')
-            cursor.execute(table.format(schema=schema, kind_in=kind_in))
+            cursor.execute(f'SET LOCAL search_path TO {schema}')
+            cursor.execute(objects.format(kind_in=kind_in))
 
         assert drift._snapshot(cursor, 'migrated', []) == drift._snapshot(cursor, 'upgraded', [])
 
